@@ -1,5 +1,6 @@
 from backend.common import Document, Bookmark
 import sqlite3
+import time
 
 # SQLite3 backend, stores data in a local .db file
 
@@ -26,6 +27,9 @@ class BackendSQLite:
         # Create the Bookmarks table if it doesn't exist
         cursor.execute('''CREATE TABLE IF NOT EXISTS bookmarks
                           (id int primary key, title text, url text, tags text)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS html_cache
+                          (url text primary key, is_html int,
+                           checked_at real)''')
         # Commit and free the cursor and connection
         cursor.close()
         connection.commit()
@@ -138,6 +142,40 @@ class BackendSQLite:
         connection.commit()
         connection.close()
         return mark
+
+    def get_cached_html_status(self, url: str, max_age_seconds: float):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT is_html, checked_at FROM html_cache WHERE url = ?",
+            (url,),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        connection.commit()
+        connection.close()
+        if not row:
+            return None
+
+        is_html, checked_at = row
+        if checked_at < time.time() - max_age_seconds:
+            return None
+        return bool(is_html)
+
+    def cache_html_status(self, url: str, is_html: bool):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            '''INSERT INTO html_cache (url, is_html, checked_at)
+               VALUES (?, ?, ?)
+               ON CONFLICT(url) DO UPDATE SET
+                   is_html = excluded.is_html,
+                   checked_at = excluded.checked_at''',
+            (url, int(is_html), time.time()),
+        )
+        cursor.close()
+        connection.commit()
+        connection.close()
 
     # Gets the details of a document present in the database.
     # Returns None if it doesn't exist.

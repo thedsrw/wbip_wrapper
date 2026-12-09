@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import tempfile
 import time
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -21,10 +22,16 @@ from trafilatura import extract_metadata
 BROWSER_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15'
 }
+DOWNLOAD_TIMEOUT = (3, 30)
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 
 config = {
     "DEBUG": False,          # some Flask specific configs
 }
+
+class InstapaperAPIError(Exception):
+    pass
+
 
 session = requests.Session()  # reuse connections; saves TCP/TLS setup time
 
@@ -42,13 +49,18 @@ def is_html(url, timeout=(3, 5)):
     try:
         with session.get(url, headers=headers, timeout=timeout,
                          allow_redirects=True, stream=True) as r:
+            if r.status_code >= 400 or "Content-Type" not in r.headers:
+                return None
             return _check(r)
     except requests.RequestException:
-        return False
+        return None
 
 
 def _check(r):
-    ctype = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    content_type = r.headers.get("Content-Type")
+    if not content_type:
+        return None
+    ctype = content_type.split(";")[0].strip().lower()
     return ctype in ("text/html", "application/xhtml+xml")
 
 
@@ -58,6 +70,11 @@ app.wsgi_app = ProxyFix(
     app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1
 )
 app.logger.setLevel(logging.INFO)
+
+@app.errorhandler(InstapaperAPIError)
+def handle_instapaper_api_error(error):
+    app.logger.warning("Instapaper API request failed: %s", error)
+    return jsonify({"error": "Instapaper API request failed"}), 502
 
 
 BASE_URL = "https://www.instapaper.com"
@@ -147,7 +164,14 @@ def get_entries():
             del mark['bookmark_id']
             del mark['type']
             if mark['url'].startswith('http'):
-                if is_html(mark['url']):
+                html_status = g_storage_backend.get_cached_html_status(
+                    mark['url'], max_age_seconds=24 * 60 * 60)
+                if html_status is None:
+                    html_status = is_html(mark['url'])
+                    if html_status is not None:
+                        g_storage_backend.cache_html_status(
+                            mark['url'], html_status)
+                if html_status:
                     mark['mimetype'] = "text/html"
             #else:
             #    extension = mark['url'].split('.')[-1]
@@ -195,31 +219,68 @@ def get_epub(id, extension):
         ), 200
 
     mark = g_storage_backend.get_bookmark(id)
-    app.logger.info(f"Building epub for {id}: {mark.title}")
     if not mark:
         get_entries()
         mark = g_storage_backend.get_bookmark(id)
     if not mark:
         return "No article?", 500
+    app.logger.info(f"Building epub for {id}: {mark.title}")
     app.logger.debug(f"mark: {mark}")
     page_content = get_api_data("/bookmarks/get_text",
                                 parameters={"bookmark_id": id})
     if not page_content:
-        url_extension = mark.url.split('.')[-1]
+        url_extension = os.path.splitext(urlparse(mark.url).path)[1].lstrip(".")
+        if not url_extension:
+            url_extension = extension
         if url_extension != extension:
             return redirect(f"/api/entries/{id}/export.{url_extension}", code=301)
         filename = f"{id}.{url_extension}"
-        headers = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15'}
-        response = requests.get(mark.url, stream=True, headers=headers)
-        if not response.ok:
-            return "No content?", 500
+        download_path = f"/tmp/{filename}"
+        temp_path = None
+        try:
+            with session.get(
+                mark.url,
+                stream=True,
+                headers=BROWSER_HEADERS,
+                timeout=DOWNLOAD_TIMEOUT,
+            ) as response:
+                if not response.ok:
+                    return "No content?", 500
+                content_length = response.headers.get("Content-Length")
+                if content_length:
+                    try:
+                        if int(content_length) > MAX_DOWNLOAD_BYTES:
+                            return "File too large", 413
+                    except ValueError:
+                        pass
 
-        with open(f"/tmp/{filename}", "wb") as fh:
-            fh.write(response.content)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", dir="/tmp", prefix=f"{id}.", suffix=".part",
+                    delete=False,
+                ) as fh:
+                    temp_path = fh.name
+                    size = 0
+                    for chunk in response.iter_content(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        size += len(chunk)
+                        if size > MAX_DOWNLOAD_BYTES:
+                            return "File too large", 413
+                        fh.write(chunk)
+                mimetype = response.headers.get("Content-Type", "text/html")
+
+            os.replace(temp_path, download_path)
+            temp_path = None
+        except requests.RequestException as e:
+            app.logger.warning(f"couldn't download {mark.url}: {e}")
+            return "No content?", 502
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.remove(temp_path)
 
         return send_file(
-            f"/tmp/{filename}",
-            mimetype=response.headers.get('Content-Type', "text/html")
+            download_path,
+            mimetype=mimetype
         ), 200
 
     r_data = {}
@@ -390,7 +451,8 @@ def get_api_data(url, parameters={}):
             return json.loads(data.decode())
         except Exception as e:
             return data.decode()
-    return {}
+    raise InstapaperAPIError(
+        f"Instapaper returned HTTP {response.get('status', 'unknown')}")
 
 # # # PROGRESS SYNC CODE
 
