@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import io
 import json
 import logging
@@ -24,6 +26,7 @@ BROWSER_HEADERS = {
 }
 DOWNLOAD_TIMEOUT = (3, 30)
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+WALLABAG_ID_PATTERN = re.compile(r"\[w-id_(\d+)\]")
 
 config = {
     "DEBUG": False,          # some Flask specific configs
@@ -62,6 +65,19 @@ def _check(r):
         return None
     ctype = content_type.split(";")[0].strip().lower()
     return ctype in ("text/html", "application/xhtml+xml")
+
+
+def _request_oauth_params():
+    authorization = request.headers.get("Authorization", "")
+    _, separator, token = authorization.partition(" ")
+    if not separator:
+        return {}
+    return dict(parse_qsl(token))
+
+
+def _oauth_token_fingerprint(token):
+    key = str(oauth_creds['secret']).encode("utf-8")
+    return hmac.new(key, token.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 app = Flask(__name__)
@@ -128,12 +144,53 @@ def get_token():
         'x_auth_username': params['username'],
         'x_auth_password': params['password']}))
     if response.status == 200:
+        access_token = content.decode('utf-8')
+        oauth_token = dict(parse_qsl(access_token)).get('oauth_token')
+        if not oauth_token:
+            raise InstapaperAPIError("Instapaper returned an invalid access token")
+        g_storage_backend.link_instapaper_token(
+            _oauth_token_fingerprint(oauth_token), params['username'])
         return jsonify({"expires_in": 1800,
                         "scope": None,
-                        "access_token": content.decode('utf-8')
+                        "access_token": access_token
                         }), 200
     else:
         return "Unauthorized", 401
+
+
+def _reconcile_koreader_progress(username, bookmark_id, mark):
+    progress = g_storage_backend.get_linked_bookmark_progress(
+        username, bookmark_id)
+    if not progress:
+        return
+
+    try:
+        instapaper_timestamp = int(mark.get('progress_timestamp') or 0)
+        instapaper_percentage = float(mark.get('progress') or 0)
+    except (TypeError, ValueError):
+        app.logger.warning(
+            "Skipping progress reconciliation for bookmark %s: invalid Instapaper progress",
+            bookmark_id,
+        )
+        return
+
+    if progress.timestamp <= instapaper_timestamp:
+        return
+    if abs(progress.percentage - instapaper_percentage) < 0.001:
+        return
+
+    get_api_data(
+        "/bookmarks/update_read_progress",
+        parameters={
+            "bookmark_id": bookmark_id,
+            "progress": progress.percentage,
+            "progress_timestamp": progress.timestamp,
+        },
+    )
+    app.logger.info(
+        "Updated Instapaper progress from KOReader for bookmark %s",
+        bookmark_id,
+    )
 
 
 @app.route("/api/entries.json", methods=["GET", "POST"])
@@ -155,10 +212,22 @@ def get_entries():
         instapaper = get_api_data(
             "/bookmarks/list",
             parameters={"limit": request.args.get('perPage', 50)})
+        oauth_token = _request_oauth_params().get('oauth_token')
+        instapaper_username = None
+        if oauth_token:
+            instapaper_username = g_storage_backend.get_instapaper_username(
+                _oauth_token_fingerprint(oauth_token))
+        if not instapaper_username:
+            app.logger.info(
+                "KOReader progress reconciliation skipped: Instapaper token is not linked; log in again")
         for mark in instapaper:
             if mark['type'] != "bookmark":
                 continue
             done = False
+            bookmark_id = int(mark['bookmark_id'])
+            if instapaper_username:
+                _reconcile_koreader_progress(
+                    instapaper_username, bookmark_id, mark)
             mark['tags'] = [x['name'] for x in mark['tags']]
             mark['id'] = mark['bookmark_id']
             del mark['bookmark_id']
@@ -541,6 +610,12 @@ def sync_progress():
 
     # Add the document to the database
     g_storage_backend.update_document(username, doc)
+    metadata = j.get("metadata")
+    filename = metadata.get("filename") if isinstance(metadata, dict) else None
+    match = WALLABAG_ID_PATTERN.search(filename or "")
+    if match:
+        g_storage_backend.update_linked_bookmark_progress(
+            username, int(match.group(1)), doc)
 
     return jsonify(dict(document=document, timestamp=timestamp))
 

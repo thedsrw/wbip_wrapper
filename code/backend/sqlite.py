@@ -30,6 +30,13 @@ class BackendSQLite:
         cursor.execute('''CREATE TABLE IF NOT EXISTS html_cache
                           (url text primary key, is_html int,
                            checked_at real)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS instapaper_token_users
+                          (token_fingerprint text primary key, username text)''')
+        cursor.execute('''CREATE TABLE IF NOT EXISTS linked_bookmark_progress
+                          (username text, bookmark_id int, document text,
+                           progress text, percentage real, device text,
+                           device_id text, timestamp int,
+                           primary key (username, bookmark_id))''')
         # Commit and free the cursor and connection
         cursor.close()
         connection.commit()
@@ -176,6 +183,73 @@ class BackendSQLite:
         cursor.close()
         connection.commit()
         connection.close()
+
+    def link_instapaper_token(self, token_fingerprint: str, username: str):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            '''INSERT INTO instapaper_token_users (token_fingerprint, username)
+               VALUES (?, ?)
+               ON CONFLICT(token_fingerprint) DO UPDATE SET
+                   username = excluded.username''',
+            (token_fingerprint, username),
+        )
+        cursor.close()
+        connection.commit()
+        connection.close()
+
+    def get_instapaper_username(self, token_fingerprint: str):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            "SELECT username FROM instapaper_token_users WHERE token_fingerprint = ?",
+            (token_fingerprint,),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        connection.close()
+        return row[0] if row else None
+
+    def update_linked_bookmark_progress(
+        self, username: str, bookmark_id: int, document: Document
+    ):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            '''INSERT INTO linked_bookmark_progress
+               (username, bookmark_id, document, progress, percentage,
+                device, device_id, timestamp)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(username, bookmark_id) DO UPDATE SET
+                   document = excluded.document,
+                   progress = excluded.progress,
+                   percentage = excluded.percentage,
+                   device = excluded.device,
+                   device_id = excluded.device_id,
+                   timestamp = excluded.timestamp''',
+            (username, bookmark_id, document.document, document.progress,
+             document.percentage, document.device, document.device_id,
+             document.timestamp),
+        )
+        cursor.close()
+        connection.commit()
+        connection.close()
+
+    def get_linked_bookmark_progress(self, username: str, bookmark_id: int):
+        connection = sqlite3.connect(self.database)
+        cursor = connection.cursor()
+        cursor.execute(
+            '''SELECT document, progress, percentage, device, device_id, timestamp
+               FROM linked_bookmark_progress
+               WHERE username = ? AND bookmark_id = ?''',
+            (username, bookmark_id),
+        )
+        row = cursor.fetchone()
+        cursor.close()
+        connection.close()
+        if not row:
+            return None
+        return Document(*row)
 
     # Gets the details of a document present in the database.
     # Returns None if it doesn't exist.

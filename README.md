@@ -37,7 +37,8 @@ it in to [Instapaper](https://www.instapaper.com/) for use with the [KOReader](h
 ## Thank You
 The code that builds the ePubs was taken from [Jacob Budin's Portable Wisdom](https://github.com/jacobbudin/portable-wisdom)
 
-This is _also_ a KOReader sync server, because I hope someday to pass KOReader's progress state back to Instapaper (and vice versa?)... 
-That code is a direct copy of [Ryan El Kochta's version of koreader-sync](https://github.com/relkochta/koreader-sync)
+This is also a KOReader sync server, based on [Ryan El Kochta's version of koreader-sync](https://github.com/relkochta/koreader-sync).
+
+To sync KOReader progress to Instapaper, use the same username for the Instapaper account and the KOReader sync account, and enable **Send document metadata** in KOReader's progress sync settings. WBIP matches the Wallabag article ID in the downloaded filename to the Instapaper bookmark. After deploying this feature, log out and back in to Instapaper through the Wallabag plugin once so WBIP can associate its OAuth token with the username. Progress is sent to Instapaper the next time KOReader refreshes the entry list. Syncing Instapaper progress back into KOReader is not currently supported.
 
 Thank you.
