@@ -446,13 +446,17 @@ def get_api_data(url, parameters={}):
     http = oauth.Client(consumer, token)
     response, data = http.request(
         f"{BASE_URL}{API_VERSION}{url}", "POST", urlencode(parameters))
-    if response.get("status") == '200':
+    status = response.get("status")
+    if status == '200':
         try:
             return json.loads(data.decode())
         except Exception as e:
             return data.decode()
+    if url == "/bookmarks/get_text" and status == '400':
+        app.logger.info("Instapaper has no readable text for bookmark; trying its URL")
+        return None
     raise InstapaperAPIError(
-        f"Instapaper returned HTTP {response.get('status', 'unknown')}")
+        f"Instapaper {url} returned HTTP {status or 'unknown'}")
 
 # # # PROGRESS SYNC CODE
 
