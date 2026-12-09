@@ -16,6 +16,11 @@ from flask import Flask, jsonify, request, send_file, redirect, g
 from my_secrets import oauth_creds
 from PIL import Image
 from werkzeug.middleware.proxy_fix import ProxyFix
+from trafilatura import extract_metadata
+
+BROWSER_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15'
+}
 
 config = {
     "DEBUG": False,          # some Flask specific configs
@@ -132,10 +137,6 @@ def get_entries():
         app.logger.debug("get entries")
         instapaper = get_api_data(
             "/bookmarks/list",
-        #    parameters={
-        #        "limit": request.args.get('perPage', 10) * request.args.get('page', 1),
-        #        "have": ",".join([x['id'] for x in entries])
-        #        })
             parameters={"limit": request.args.get('perPage', 50)})
         for mark in instapaper:
             if mark['type'] != "bookmark":
@@ -223,18 +224,16 @@ def get_epub(id, extension):
 
     r_data = {}
     if mark.url.startswith('http'):
-        app.logger.debug(f"enriching {id} with readable data")
+        app.logger.debug(f"enriching {id} with page metadata")
+        r_data['domain'] = urlparse(mark.url).netloc.replace("www.", "", 1)
         try:
-            r_data = requests.post(
-                'http://postlight:3000/parse-html', json={'url': mark.url}).json()
-            for k in ['content', 'title', 'dek', 'next_page_url', 'url', 'message']:
-                try:
-                    r_data.pop(k)
-                except:
-                    pass
+            resp = session.get(mark.url, headers=BROWSER_HEADERS, timeout=(3, 10))
+            if resp.ok and _check(resp):
+                md = extract_metadata(resp.text, default_url=mark.url)
+                if md and md.author:
+                    r_data['author'] = md.author.replace(";", ",")
         except Exception as e:
-            app.logger.warning(f"couldn't enrich {mark.title} with postlight: {e}")
-            pass
+            app.logger.warning(f"couldn't enrich {mark.title}: {e}")
     else:
         r_data['author'] = "email"
     r_data.update(mark.__dict__)
