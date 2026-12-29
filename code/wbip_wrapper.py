@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import time
+from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 import backend.sqlite
@@ -27,6 +28,25 @@ BROWSER_HEADERS = {
 DOWNLOAD_TIMEOUT = (3, 30)
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 WALLABAG_ID_PATTERN = re.compile(r"\[w-id_(\d+)\]")
+
+# KOReader sends "KOReader/<version> (<model>; <os>; <arch>; ...) LuaSocket/..."
+KOREADER_MODEL_PATTERN = re.compile(r"^KOReader/\S+ \(([^;)]+);")
+
+
+class ImageProfile(NamedTuple):
+    name: str  # part of the epub cache filename
+    max_size: tuple[int, int]
+    greyscale: bool
+
+
+# Unknown devices get large colour images: KOReader can scale down, not up
+DEFAULT_IMAGE_PROFILE = ImageProfile("default", (1264, 1680), False)
+IMAGE_PROFILES = {
+    "kobo_monza": ImageProfile("klc", (1264, 1680), False),  # Kobo Libra Colour
+    "leaf2": ImageProfile("leaf2", (1264, 1680), True),  # Boox Leaf 2
+    "virgo_perf1": ImageProfile("inkpalm", (720, 1280), True),  # Moaan InkPalm 5
+    "kindle4": ImageProfile("kindle4", (600, 800), True),  # Kindle 4 non-touch
+}
 
 config = {
     "DEBUG": False,          # some Flask specific configs
@@ -73,6 +93,12 @@ def _request_oauth_params():
     if not separator:
         return {}
     return dict(parse_qsl(token))
+
+
+def _image_profile():
+    match = KOREADER_MODEL_PATTERN.match(request.headers.get("User-Agent", ""))
+    model = match.group(1).strip().lower() if match else ""
+    return IMAGE_PROFILES.get(model, DEFAULT_IMAGE_PROFILE)
 
 
 def _oauth_token_fingerprint(token):
@@ -279,11 +305,13 @@ def post_tags(id):
 def get_epub(id, extension):
     app.logger.debug(f"id: {id}")
     global g_storage_backend
-    if os.path.exists(f"/tmp/{id}.epub"):
+    profile = _image_profile()
+    epub_path = f"/tmp/{id}-{profile.name}.epub"
+    if os.path.exists(epub_path):
         if request.method == "HEAD":
             return jsonify({"id": id}, 200)
         return send_file(
-            f"/tmp/{id}.epub",
+            epub_path,
             mimetype='application/epub+zip'
         ), 200
 
@@ -293,7 +321,7 @@ def get_epub(id, extension):
         mark = g_storage_backend.get_bookmark(id)
     if not mark:
         return "No article?", 500
-    app.logger.info(f"Building epub for {id}: {mark.title}")
+    app.logger.info(f"Building epub for {id} ({profile.name} images): {mark.title}")
     app.logger.debug(f"mark: {mark}")
     page_content = get_api_data("/bookmarks/get_text",
                                 parameters={"bookmark_id": id})
@@ -413,11 +441,6 @@ def get_epub(id, extension):
     book.add_item(nav_css)
     book.spine = chapters
 
-    IMAGE_GREYSCALE = False
-
-    # Maximum dimensions of embedded images
-    IMAGE_MAX_SIZE = (1000, 1000)
-
     # now cache images into the book
     for item in book.items:
         if type(item) is not epub.EpubHtml:
@@ -475,14 +498,14 @@ def get_epub(id, extension):
                     # Create smaller, optionally greyscale image
                     # convert to `RGBA` before `L` or Pillow will complain
                     im = Image.open(original).convert('RGBA')
-                    im.thumbnail(IMAGE_MAX_SIZE)
+                    im.thumbnail(profile.max_size)
                     fmt = 'png' if ext == '.png' else 'jpeg'
-                    if fmt == 'jpeg':
-                        # JPEG has no alpha channel: flatten onto white
+                    if fmt == 'jpeg' or profile.greyscale:
+                        # JPEG and `L` have no alpha channel: flatten onto white
                         background = Image.new('RGB', im.size, 'white')
                         background.paste(im, mask=im.getchannel('A'))
                         im = background
-                    if IMAGE_GREYSCALE:
+                    if profile.greyscale:
                         im = im.convert('L')
                     im.save(thumbnail, fmt)
 
@@ -501,14 +524,14 @@ def get_epub(id, extension):
             img['src'] = name
         item.content = str(soup.body)
     try:
-        epub.write_epub(f"/tmp/{r_data['id']}.epub", book)
+        epub.write_epub(epub_path, book)
     except:
         return f"Cannot build epub for {id}", 500
 
     if request.method == "HEAD":
         return jsonify({"id": id}, 200)
     return send_file(
-        f"/tmp/{r_data['id']}.epub",
+        epub_path,
         mimetype='application/epub+zip'
     ), 200
 
