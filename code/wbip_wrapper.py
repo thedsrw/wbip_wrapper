@@ -7,6 +7,8 @@ import os
 import re
 import tempfile
 import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 from urllib.parse import parse_qsl, urlencode, urlparse
 
@@ -27,6 +29,7 @@ BROWSER_HEADERS = {
 }
 DOWNLOAD_TIMEOUT = (3, 30)
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+FETCH_WORKERS = 8  # parallel link checks / image downloads per request
 WALLABAG_ID_PATTERN = re.compile(r"\[w-id_(\d+)\]")
 
 # KOReader sends "KOReader/<version> (<model>; <os>; <arch>; ...) LuaSocket/..."
@@ -95,6 +98,28 @@ def _request_oauth_params():
     return dict(parse_qsl(token))
 
 
+def _is_logged_in():
+    # Tokens are recorded in get_token() once Instapaper has accepted the login
+    oauth_token = _request_oauth_params().get('oauth_token')
+    return bool(oauth_token and g_storage_backend.get_instapaper_username(
+        _oauth_token_fingerprint(oauth_token)))
+
+
+def _fetch_image(url):
+    try:
+        with requests.get(url, timeout=3.05, stream=True) as response:
+            content = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                content += chunk
+                if len(content) > MAX_DOWNLOAD_BYTES:
+                    app.logger.warning(f"Skipping image {url}: too large")
+                    return None
+            return bytes(content)
+    except (requests.RequestException, ValueError) as e:
+        app.logger.warning(f"Skipping image {url}: {e}")
+        return None
+
+
 def _image_profile():
     match = KOREADER_MODEL_PATTERN.match(request.headers.get("User-Agent", ""))
     model = match.group(1).strip().lower() if match else ""
@@ -124,7 +149,6 @@ API_VERSION = "/api/1"
 
 consumer = oauth.Consumer(
     oauth_creds['key'], oauth_creds['secret'])
-client = oauth.Client(consumer)
 
 try:
     with open("domain_map.json") as fh:
@@ -165,7 +189,7 @@ def get_token():
         params = dict(parse_qsl(request.get_data().decode()))
     app.logger.info(f"Logging in {params['username']}")
     access_token_url = f"{BASE_URL}{API_VERSION}/oauth/access_token"
-    response, content = client.request(access_token_url, "POST", urlencode({
+    response, content = oauth.Client(consumer).request(access_token_url, "POST", urlencode({
         'x_auth_mode': 'client_auth',
         'x_auth_username': params['username'],
         'x_auth_password': params['password']}))
@@ -219,6 +243,20 @@ def _reconcile_koreader_progress(username, bookmark_id, mark):
     )
 
 
+def _html_statuses(urls):
+    statuses = {
+        url: g_storage_backend.get_cached_html_status(
+            url, max_age_seconds=24 * 60 * 60)
+        for url in urls}
+    unknown = [url for url, status in statuses.items() if status is None]
+    with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+        for url, status in zip(unknown, pool.map(is_html, unknown)):
+            statuses[url] = status
+            if status is not None:
+                g_storage_backend.cache_html_status(url, status)
+    return statuses
+
+
 @app.route("/api/entries.json", methods=["GET", "POST"])
 def get_entries():
     global g_storage_backend
@@ -246,6 +284,9 @@ def get_entries():
         if not instapaper_username:
             app.logger.info(
                 "KOReader progress reconciliation skipped: Instapaper token is not linked; log in again")
+        html_statuses = _html_statuses({
+            mark['url'] for mark in instapaper
+            if mark['type'] == "bookmark" and mark['url'].startswith('http')})
         for mark in instapaper:
             if mark['type'] != "bookmark":
                 continue
@@ -258,16 +299,8 @@ def get_entries():
             mark['id'] = mark['bookmark_id']
             del mark['bookmark_id']
             del mark['type']
-            if mark['url'].startswith('http'):
-                html_status = g_storage_backend.get_cached_html_status(
-                    mark['url'], max_age_seconds=24 * 60 * 60)
-                if html_status is None:
-                    html_status = is_html(mark['url'])
-                    if html_status is not None:
-                        g_storage_backend.cache_html_status(
-                            mark['url'], html_status)
-                if html_status:
-                    mark['mimetype'] = "text/html"
+            if html_statuses.get(mark['url']):
+                mark['mimetype'] = "text/html"
             #else:
             #    extension = mark['url'].split('.')[-1]
             #    mark['url'] = f"https://wbip.dsrw.org/api/entries/{mark['id']}/export.{extension}"
@@ -305,13 +338,24 @@ def post_tags(id):
 def get_epub(id, extension):
     app.logger.debug(f"id: {id}")
     global g_storage_backend
+    # Cached files are shared between users, but only with logged in ones
+    if not _is_logged_in():
+        return "Unauthorized", 401
     profile = _image_profile()
     epub_path = f"/tmp/{id}-{profile.name}.epub"
+    # Bookmarks that link straight to an epub are saved as-is for all devices.
+    # Other content can end up under that name too, so check it's a zip.
+    original_epub_path = f"/tmp/{id}.epub"
+    cached_path = None
     if os.path.exists(epub_path):
+        cached_path = epub_path
+    elif zipfile.is_zipfile(original_epub_path):
+        cached_path = original_epub_path
+    if cached_path:
         if request.method == "HEAD":
             return jsonify({"id": id}, 200)
         return send_file(
-            epub_path,
+            cached_path,
             mimetype='application/epub+zip'
         ), 200
 
@@ -447,8 +491,7 @@ def get_epub(id, extension):
             continue
         soup = BeautifulSoup('<html><body>%s</body></html>' %
                              item.content, 'html5lib')
-        image_names = set()
-        img_count = 0
+        images = []
         for img in soup.find_all('img'):
             src = img.get('src')
 
@@ -456,48 +499,41 @@ def get_epub(id, extension):
             if not src or "_noimg" in mark.tags:
                 img.decompose()
                 continue
-            if src.startswith('denied:'):
+            if src.startswith(('denied:', 'data:')):
                 img.decompose()
                 continue
-            if src.startswith('data:'):
-                img.decompose()
-                continue
-            img_count += 1
-            if img_count > 25:
+            if len(images) >= 25:
                 break
-            src_parts = urlparse(src)
-            ext = os.path.splitext(src_parts.path)[1]
-            name = str(hash(src)) + ext
+            try:
+                ext = os.path.splitext(urlparse(src).path)[1]
+            except ValueError as e:
+                app.logger.warning(f"Skipping image {src}: {e}")
+                continue
+            img['src'] = re.sub("%2C$", "", src)
+            images.append((img, str(hash(src)), ext))
 
+        urls = {image_id: img['src'] for img, image_id, _ in images}
+        with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as pool:
+            contents = dict(zip(urls, pool.map(_fetch_image, urls.values())))
+
+        image_names = set()
+        for img, image_id, ext in images:
+            name = image_id + ext
             if name not in image_names:
-                # Create `EpubImage` wrapper object
-                image = epub.EpubImage()
-                image.id = str(hash(src))
-                image.file_name = name
-
-                thumbnail = io.BytesIO()
-
-                img['src'] = re.sub("%2C$", "", img['src'])
-                try:
-                    app.logger.debug(f"Downloading image {img['src']}")
-                    content = requests.get(
-                        img['src'], timeout=3.05).content
-                except (requests.exceptions.ContentDecodingError,
-                        requests.exceptions.ConnectionError,
-                        requests.exceptions.ReadTimeout,
-                        requests.exceptions.InvalidSchema,
-                        requests.exceptions.MissingSchema) as e:
-                    app.logger.warning('ERROR: Skipping image %s' %
-                                       (img['src']))
+                content = contents[image_id]
+                if content is None:
                     continue
 
-                original = io.BytesIO()
-                original.write(content)
+                # Create `EpubImage` wrapper object
+                image = epub.EpubImage()
+                image.id = image_id
+                image.file_name = name
+                thumbnail = io.BytesIO()
 
                 try:
                     # Create smaller, optionally greyscale image
                     # convert to `RGBA` before `L` or Pillow will complain
-                    im = Image.open(original).convert('RGBA')
+                    im = Image.open(io.BytesIO(content)).convert('RGBA')
                     im.thumbnail(profile.max_size)
                     fmt = 'png' if ext == '.png' else 'jpeg'
                     if fmt == 'jpeg' or profile.greyscale:
@@ -508,24 +544,30 @@ def get_epub(id, extension):
                     if profile.greyscale:
                         im = im.convert('L')
                     im.save(thumbnail, fmt)
-
-                except OSError as e:
+                except Exception as e:
+                    # Pillow raises many types on bad input (OSError,
+                    # DecompressionBombError, ...); never lose the article
                     app.logger.warning('Skipping image %s (%s)' %
                                        (img['src'], e))
                     continue
 
-                thumbnail.seek(0)
-
-                image.content = thumbnail.read()
+                image.content = thumbnail.getvalue()
                 book.add_item(image)
                 image_names.add(name)
 
             img['style'] = 'max-width: 100%'
             img['src'] = name
         item.content = str(soup.body)
+    # Write then rename, so other requests never see a half-written epub
+    fd, temp_path = tempfile.mkstemp(
+        dir="/tmp", prefix=f"{id}.", suffix=".part")
+    os.close(fd)
     try:
-        epub.write_epub(epub_path, book)
-    except:
+        epub.write_epub(temp_path, book)
+        os.replace(temp_path, epub_path)
+    except Exception:
+        app.logger.exception(f"Cannot build epub for {id}")
+        os.remove(temp_path)
         return f"Cannot build epub for {id}", 500
 
     if request.method == "HEAD":
