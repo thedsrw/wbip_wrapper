@@ -35,6 +35,15 @@ it in to [Instapaper](https://www.instapaper.com/) for use with the [KOReader](h
 6. **OR** reach out to _dlg_ on the [MobileRead Forums](https://www.mobileread.com), you can try their server and see if it works for you.
 
 
+## Who can use your server
+By default, anyone with an Instapaper account who can reach your server can log in. To limit it, list the allowed usernames in a `.env` file next to `docker-compose.yml`:
+```
+WBIP_ALLOWED_USERS=me@example.com,friend@example.com
+```
+This covers Instapaper logins and new KOReader sync accounts, so use the same username for both.
+
+WBIP only fetches articles and images from public internet addresses. Bookmarks that point at your local network won't be downloaded.
+
 ## KOReader Sync
 This is also a KOReader sync server. Use the same URL as the Wallabag plugin.
 
