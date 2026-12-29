@@ -21,6 +21,7 @@ from ebooklib import epub
 from flask import Flask, jsonify, request, send_file, redirect, g
 from my_secrets import oauth_creds
 from PIL import Image
+from public_http import PublicOnlyAdapter
 from werkzeug.middleware.proxy_fix import ProxyFix
 from trafilatura import extract_metadata
 
@@ -60,6 +61,20 @@ class InstapaperAPIError(Exception):
 
 
 session = requests.Session()  # reuse connections; saves TCP/TLS setup time
+# Use this session for every URL that comes from a bookmark or an article
+session.mount("http://", PublicOnlyAdapter())
+session.mount("https://", PublicOnlyAdapter())
+
+# Optional comma-separated list of usernames; empty means anyone may log in
+ALLOWED_USERS = {
+    name.strip().lower()
+    for name in os.environ.get("WBIP_ALLOWED_USERS", "").split(",")
+    if name.strip()}
+
+
+def _is_allowed_user(username):
+    return not ALLOWED_USERS or str(username).strip().lower() in ALLOWED_USERS
+
 
 def is_html(url, timeout=(3, 5)):
     headers = {"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1"}
@@ -101,13 +116,16 @@ def _request_oauth_params():
 def _is_logged_in():
     # Tokens are recorded in get_token() once Instapaper has accepted the login
     oauth_token = _request_oauth_params().get('oauth_token')
-    return bool(oauth_token and g_storage_backend.get_instapaper_username(
-        _oauth_token_fingerprint(oauth_token)))
+    if not oauth_token:
+        return False
+    username = g_storage_backend.get_instapaper_username(
+        _oauth_token_fingerprint(oauth_token))
+    return bool(username) and _is_allowed_user(username)
 
 
 def _fetch_image(url):
     try:
-        with requests.get(url, timeout=3.05, stream=True) as response:
+        with session.get(url, timeout=3.05, stream=True) as response:
             content = bytearray()
             for chunk in response.iter_content(chunk_size=64 * 1024):
                 content += chunk
@@ -161,6 +179,13 @@ app.logger.debug(f"domain_map: {domain_map}")
 def start_timer():
     g.start = time.perf_counter()
 
+@app.before_request
+def check_allowed_user():
+    # Also turns away logins from before the user was removed from the list
+    if (ALLOWED_USERS and request.path.startswith("/api/")
+            and not _is_logged_in()):
+        return "Unauthorized", 401
+
 @app.after_request
 def log_request(response):
     duration_ms = (time.perf_counter() - g.start) * 1000
@@ -187,6 +212,9 @@ def get_token():
         params = json.loads(request.get_data())
     except:
         params = dict(parse_qsl(request.get_data().decode()))
+    if not _is_allowed_user(params['username']):
+        app.logger.warning(f"Login refused for {params['username']}: not in WBIP_ALLOWED_USERS")
+        return "Unauthorized", 401
     app.logger.info(f"Logging in {params['username']}")
     access_token_url = f"{BASE_URL}{API_VERSION}/oauth/access_token"
     response, content = oauth.Client(consumer).request(access_token_url, "POST", urlencode({
@@ -619,6 +647,8 @@ def register():
     # Check that they're both present
     if (not username) or (not userkey):
         return "Invalid Request", 400
+    if not _is_allowed_user(username):
+        return "Registration is not open to this username", 403
     if not g_storage_backend.create_user(username, userkey):
         return "Username is already registered", 409
 
