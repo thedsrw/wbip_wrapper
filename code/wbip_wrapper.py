@@ -10,10 +10,9 @@ import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import backend.sqlite
-import oauth2 as oauth
 import requests
 from backend.common import Bookmark, Document
 from bs4 import BeautifulSoup
@@ -22,6 +21,7 @@ from flask import Flask, jsonify, request, send_file, redirect, g
 from my_secrets import oauth_creds
 from PIL import Image
 from public_http import PublicOnlyAdapter
+from requests_oauthlib import OAuth1
 from werkzeug.middleware.proxy_fix import ProxyFix
 from trafilatura import extract_metadata
 
@@ -165,8 +165,18 @@ def handle_instapaper_api_error(error):
 BASE_URL = "https://www.instapaper.com"
 API_VERSION = "/api/1"
 
-consumer = oauth.Consumer(
-    oauth_creds['key'], oauth_creds['secret'])
+INSTAPAPER_TIMEOUT = (5, 30)
+
+
+def _instapaper_post(path, parameters, token=None, token_secret=None):
+    auth = OAuth1(oauth_creds['key'], oauth_creds['secret'],
+                  token, token_secret, signature_type='body')
+    try:
+        return requests.post(f"{BASE_URL}{API_VERSION}{path}", data=parameters,
+                             auth=auth, timeout=INSTAPAPER_TIMEOUT)
+    except requests.RequestException as e:
+        raise InstapaperAPIError(f"Instapaper {path} failed: {e}") from e
+
 
 try:
     with open("domain_map.json") as fh:
@@ -216,13 +226,12 @@ def get_token():
         app.logger.warning(f"Login refused for {params['username']}: not in WBIP_ALLOWED_USERS")
         return "Unauthorized", 401
     app.logger.info(f"Logging in {params['username']}")
-    access_token_url = f"{BASE_URL}{API_VERSION}/oauth/access_token"
-    response, content = oauth.Client(consumer).request(access_token_url, "POST", urlencode({
+    response = _instapaper_post("/oauth/access_token", {
         'x_auth_mode': 'client_auth',
         'x_auth_username': params['username'],
-        'x_auth_password': params['password']}))
-    if response.status == 200:
-        access_token = content.decode('utf-8')
+        'x_auth_password': params['password']})
+    if response.status_code == 200:
+        access_token = response.content.decode('utf-8')
         oauth_token = dict(parse_qsl(access_token)).get('oauth_token')
         if not oauth_token:
             raise InstapaperAPIError("Instapaper returned an invalid access token")
@@ -609,22 +618,20 @@ def get_epub(id, extension):
 def get_api_data(url, parameters={}):
     token = request.headers['Authorization'].split(" ", 2)[1]
     token = dict(parse_qsl(token))
-    token = oauth.Token(token.get("oauth_token"),
-                        token.get('oauth_token_secret'))
-    http = oauth.Client(consumer, token)
-    response, data = http.request(
-        f"{BASE_URL}{API_VERSION}{url}", "POST", urlencode(parameters))
-    status = response.get("status")
-    if status == '200':
+    response = _instapaper_post(url, parameters, token.get("oauth_token"),
+                                token.get('oauth_token_secret'))
+    status = response.status_code
+    if status == 200:
+        data = response.content.decode()
         try:
-            return json.loads(data.decode())
-        except Exception as e:
-            return data.decode()
-    if url == "/bookmarks/get_text" and status == '400':
+            return json.loads(data)
+        except ValueError:
+            return data
+    if url == "/bookmarks/get_text" and status == 400:
         app.logger.info("Instapaper has no readable text for bookmark; trying its URL")
         return None
     raise InstapaperAPIError(
-        f"Instapaper {url} returned HTTP {status or 'unknown'}")
+        f"Instapaper {url} returned HTTP {status}")
 
 # # # PROGRESS SYNC CODE
 
