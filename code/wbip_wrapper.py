@@ -413,7 +413,7 @@ def get_epub(id, extension):
     book.add_item(nav_css)
     book.spine = chapters
 
-    IMAGE_GREYSCALE = True
+    IMAGE_GREYSCALE = False
 
     # Maximum dimensions of embedded images
     IMAGE_MAX_SIZE = (1000, 1000)
@@ -472,13 +472,19 @@ def get_epub(id, extension):
                 original.write(content)
 
                 try:
-                    # Create smaller, greyscale image from source image
+                    # Create smaller, optionally greyscale image
                     # convert to `RGBA` before `L` or Pillow will complain
                     im = Image.open(original).convert('RGBA')
                     im.thumbnail(IMAGE_MAX_SIZE)
+                    fmt = 'png' if ext == '.png' else 'jpeg'
+                    if fmt == 'jpeg':
+                        # JPEG has no alpha channel: flatten onto white
+                        background = Image.new('RGB', im.size, 'white')
+                        background.paste(im, mask=im.getchannel('A'))
+                        im = background
                     if IMAGE_GREYSCALE:
                         im = im.convert('L')
-                    im.save(thumbnail, 'png' if ext == '.png' else 'jpeg')
+                    im.save(thumbnail, fmt)
 
                 except OSError as e:
                     app.logger.warning('Skipping image %s (%s)' %
